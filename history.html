@@ -1126,7 +1126,7 @@
         setBtnLoading("btn_export_csv", "btn_csv_text", "btn_csv_spinner", true, "Generando…", "Exportar CSV");
 
         const csvLines = [];
-        csvLines.push("Entrega,Expediente,Fecha,Estado,Despachador,Barcode,Producto,Estado producto,Cantidad original,Cantidad efectiva,Motivo correccion");
+        csvLines.push("Entrega,Expediente,Fecha,Estado,Despachador,Barcode,Producto,Estado producto,Cantidad original,Cantidad efectiva,Motivo correccion,Venta ERP,Comprobante ERP");
 
         for (const r of lastRenderedRows) {
           const items = await fetchDispatchDetail(r.delivery_no);
@@ -1135,7 +1135,7 @@
               r.delivery_no || "", r.expediente || "",
               fmtTime(r.confirmed_at || r.created_at),
               r.status || "", r.created_by_name || "",
-              "", "", "", "", r.total_units || 0, ""
+              "", "", "", "", r.total_units || 0, "", r.external_sale_no || "", r.external_voucher_no || ""
             ].map(csvEscape).join(","));
           } else {
             items.forEach(it => {
@@ -1147,7 +1147,7 @@
                 it.line_status === "removed" ? "Retirado" : "Activo",
                 it.original_qty ?? it.qty ?? 0,
                 it.qty || 0,
-                it.correction_reason || ""
+                it.correction_reason || "", r.external_sale_no || "", r.external_voucher_no || ""
               ].map(csvEscape).join(","));
             });
           }
@@ -1228,10 +1228,12 @@
         const itemCount = d.items ? d.items.length : 0;
         const rowspan = Math.max(itemCount, 1);
         const mainStyle = d.status === 'voided' ? 'color:#999;text-decoration:line-through;' : '';
+        const deliveryRef = escapeHtml(String(d.delivery_no || '—')) +
+          (d.external_voucher_no ? `<br><small>${escapeHtml(d.external_voucher_no)}</small>` : '');
 
         if (itemCount === 0) {
           rows += `<tr style="${mainStyle}">
-            <td>${d.delivery_no || '—'}</td>
+            <td>${deliveryRef}</td>
             <td>${escapeHtml(d.expediente || '')}</td>
             <td>${fmtTime(d.confirmed_at || d.created_at)}</td>
             <td>${statusLabel(d.status)}</td>
@@ -1245,7 +1247,7 @@
             rows += '<tr style="' + mainStyle + itemStyle + '">';
             if (idx === 0) {
               rows += `
-                <td rowspan="${rowspan}">${d.delivery_no || '—'}</td>
+                <td rowspan="${rowspan}">${deliveryRef}</td>
                 <td rowspan="${rowspan}">${escapeHtml(d.expediente || '')}</td>
                 <td rowspan="${rowspan}">${fmtTime(d.confirmed_at || d.created_at)}</td>
                 <td rowspan="${rowspan}">${statusLabel(d.status)}</td>

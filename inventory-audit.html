@@ -1098,7 +1098,7 @@
       const text = await res.text();
       let data = null;
       try{ data = text ? JSON.parse(text) : null; }catch{ data = null; }
-      if(!res.ok) throw new Error(data?.message || data?.details || "Error de conexion.");
+      if(!res.ok) throw Object.assign(new Error(data?.message || data?.details || "Error de conexion."), { code:data?.code });
       return data;
     }
 
@@ -1530,16 +1530,25 @@
 
       el("movement_count").textContent = movements.length;
       el("tbody_movements").innerHTML = movements.length ? movements.map(row => {
+        const partial = row.movement_type === "partial_dispatch_reconciliation";
+        const partialLabel = row.status === "voided" ? "Conciliación anulada" : "Salida conciliada";
+        const info = row.metadata || {};
         const reclassRef = row.source_type === "inventory_reclass"
           ? `Reclasificacion ${row.metadata?.counterpart_external_code || ""} ${row.metadata?.reference_doc || ""}`
           : "";
-        const ref = row.delivery_no ? `Despacho ${row.delivery_no}` : row.external_purchase_no ? `Compra ${row.external_purchase_no} ${row.voucher_no || ""}` : reclassRef || row.source_type;
+        const ref = partial
+          ? `#${row.delivery_no} · Original #${info.original_delivery_no} · Venta ${info.external_sale_no} · ${row.voucher_no}`
+          : row.delivery_no ? `Despacho ${row.delivery_no}` : row.external_purchase_no ? `Compra ${row.external_purchase_no} ${row.voucher_no || ""}` : reclassRef || row.source_type;
+        const recordedLots = Array.isArray(info.original_recorded_lots) ? info.original_recorded_lots.join(", ") : "";
+        const note = partial
+          ? `${units(info.delivered_qty)} entregada(s) · Lote físico ${info.physical_lot} · Vence ${(info.expiry_month || "").slice(0, 7).split("-").reverse().join("/")}${recordedLots ? ` · Lote descontado originalmente: ${recordedLots}` : ""}`
+          : row.created_by_name || info.reason || row.note || "";
         return `
           <tr>
             <td class="small">${fmtDate(row.created_at)}</td>
             <td><div class="fw-semibold truncate">${esc(row.medicine_name)}</div><div class="small text-muted">${esc(row.external_code || row.barcode || "")} ${row.resolved ? "" : "- sin cruce"}</div></td>
-            <td><span class="badge ${movementBadge(row.movement_type)}">${esc(row.movement_type)}</span><div class="small text-muted">${esc(row.created_by_name || row.metadata?.reason || row.note || "")}</div></td>
-            <td class="text-end fw-semibold ${Number(row.qty_delta) < 0 ? "text-danger" : "text-success"}">${units(row.qty_delta)}</td>
+            <td><span class="badge ${partial ? "text-bg-secondary" : movementBadge(row.movement_type)}">${partial ? partialLabel : esc(row.movement_type)}</span><div class="small text-muted">${esc(note)}</div></td>
+            <td class="text-end fw-semibold ${partial ? "text-muted" : Number(row.qty_delta) < 0 ? "text-danger" : "text-success"}">${partial ? "Sin efecto (0)" : units(row.qty_delta)}</td>
             <td class="small">${esc(ref)}</td>
           </tr>`;
       }).join("") : `<tr><td colspan="5" class="text-center text-muted py-4">No hay movimientos.</td></tr>`;
@@ -2942,10 +2951,14 @@
           p_query:el("q").value.trim(),
           p_limit:Number(el("limit").value || 80)
         };
-        const [data, variance, sessions] = await Promise.all([
+        const [data, variance, sessions, reconciliations] = await Promise.all([
           callRpc("rpc_inventory_audit", payload),
           callRpc("rpc_inventory_variance_control", payload),
-          callRpc("rpc_inventory_variance_sessions", { p_session_token:s.token, p_limit:40 }).catch(() => [])
+          callRpc("rpc_inventory_variance_sessions", { p_session_token:s.token, p_limit:40 }).catch(() => []),
+          callRpc("rpc_inventory_partial_reconciliations", payload).catch(err => {
+            if(err.code === "PGRST202") return [];
+            throw err;
+          })
         ]);
         renderVarianceSessions(sessions);
         let resolution;
@@ -2960,7 +2973,10 @@
           resolution = await callRpc("rpc_inventory_count_resolution_board", payload)
             .catch(() => ({ rpc_error:err.message, rows:[] }));
         }
-        renderAudit(data || {});
+        const movements = [...(data?.movements || []), ...reconciliations]
+          .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+          .slice(0, Math.max(10, Math.min(payload.p_limit, 200)));
+        renderAudit({ ...(data || {}), movements });
         renderVariance(variance || {});
         if(resolution?.rpc_error){
           varianceRowsCache = [];
