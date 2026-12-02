@@ -392,6 +392,43 @@
 
           <div id="m_note_block" class="alert alert-warning d-none mt-3 mb-0"></div>
 
+          <details id="m_reconcile" class="d-none mt-3 border-top pt-3">
+            <summary class="fw-semibold">Conciliar unidades pendientes</summary>
+            <form id="m_reconcile_form" class="mt-3">
+              <div class="row g-2">
+                <div class="col-12 col-md-8">
+                  <label class="form-label" for="rec_item">Producto de la entrega</label>
+                  <select id="rec_item" class="form-select" required></select>
+                </div>
+                <div class="col-12 col-md-4">
+                  <label class="form-label" for="rec_qty">Total facturado del producto</label>
+                  <input id="rec_qty" class="form-control" type="number" min="1" max="2147483647" step="1" required>
+                </div>
+                <div class="col-12 col-sm-4">
+                  <label class="form-label" for="rec_sale">Número de venta ERP</label>
+                  <input id="rec_sale" class="form-control" type="number" min="1" max="2147483647" step="1" required>
+                </div>
+                <div class="col-12 col-sm-8">
+                  <label class="form-label" for="rec_voucher">Comprobante ERP</label>
+                  <input id="rec_voucher" class="form-control" maxlength="120" required>
+                </div>
+                <div class="col-12 col-sm-6">
+                  <label class="form-label" for="rec_lot">Lote físico entregado</label>
+                  <input id="rec_lot" class="form-control" maxlength="80" required>
+                </div>
+                <div class="col-12 col-sm-6">
+                  <label class="form-label" for="rec_expiry">Vencimiento</label>
+                  <input id="rec_expiry" class="form-control" type="month" required>
+                </div>
+              </div>
+              <div id="rec_feedback" class="d-none mt-2" role="status"></div>
+              <div class="d-flex align-items-center flex-wrap gap-2 mt-3">
+                <button id="rec_submit" type="submit" class="btn btn-primary btn-sm">Registrar conciliación</button>
+                <span class="small text-muted" id="rec_preview"></span>
+              </div>
+            </form>
+          </details>
+
           <!-- ===== SECCIÓN ANULAR (solo visible para admin, oculta si ya está voided) ===== -->
           <div id="m_void_section" class="d-none mt-3">
             <hr>
@@ -812,12 +849,84 @@
     let currentDeliveryNo = null;
     let currentAdjustItemId = null;
     let currentDispatchStatus = null;
+    let currentReconciliation = null;
+    let reconciliationSaving = false;
+
+    function pendingReconciliationQty(){
+      const recorded = currentReconciliation?.items.get(el("rec_item").value) || 0;
+      const invoiced = Number(el("rec_qty").value);
+      return Number.isSafeInteger(invoiced) && recorded > 0 && invoiced > recorded ? invoiced - recorded : 0;
+    }
+
+    function updateReconciliationPreview(){
+      const pending = pendingReconciliationQty();
+      el("rec_preview").textContent = pending ? `${pending} pendiente(s) · Sin cambio de inventario` : "";
+      el("rec_submit").disabled = reconciliationSaving || !pending;
+    }
+
+    function configureReconciliation(header, items, allowed){
+      const form = el("m_reconcile_form");
+      form.reset();
+      el("m_reconcile").open = false;
+      el("rec_item").replaceChildren();
+      el("rec_feedback").className = "d-none mt-2";
+      const byBarcode = new Map();
+      if (allowed && header.confirmed_at && header.delivery_no) {
+        for (const item of items) {
+          const qty = Number(item.qty);
+          if (item.line_status === "removed" || !item.barcode || !(qty > 0)) continue;
+          if (!byBarcode.has(item.barcode)) el("rec_item").add(new Option(item.product_name || item.barcode, item.barcode));
+          byBarcode.set(item.barcode, (byBarcode.get(item.barcode) || 0) + qty);
+        }
+      }
+      currentReconciliation = byBarcode.size ? {
+        deliveryNo: Number(header.delivery_no), date: AppTime.todayYmd(new Date(header.confirmed_at)), items: byBarcode
+      } : null;
+      el("m_reconcile").classList.toggle("d-none", !currentReconciliation);
+      updateReconciliationPreview();
+    }
+
+    async function submitReconciliation(event){
+      event.preventDefault();
+      const request = currentReconciliation;
+      const session = getSession();
+      if (!request || session.role !== "admin" || reconciliationSaving || !pendingReconciliationQty()) return;
+      const feedback = el("rec_feedback");
+      reconciliationSaving = true;
+      updateReconciliationPreview();
+      try {
+        const row = await callRpc("rpc_dispatch_reconcile_partial", {
+          p_session_token: session.token,
+          p_delivery_no: request.deliveryNo,
+          p_external_sale_no: Number(el("rec_sale").value),
+          p_voucher_no: el("rec_voucher").value.trim(),
+          p_sale_date: request.date,
+          p_barcode: el("rec_item").value,
+          p_invoiced_qty: Number(el("rec_qty").value),
+          p_physical_lot: el("rec_lot").value.trim(),
+          p_expiry_month: `${el("rec_expiry").value}-01`
+        });
+        if (currentReconciliation !== request) return;
+        feedback.className = "alert alert-success mt-2";
+        feedback.textContent = `${row.already_registered ? "Ya registrada" : "Conciliación registrada"}: entrega #${row.delivery_no}, ${row.qty} unidad(es). Inventario sin cambios.`;
+        el("rec_qty").value = "";
+        if (!el("delivery_no").value.trim()) await search();
+      } catch (err) {
+        if (currentReconciliation !== request) return;
+        feedback.className = "alert alert-danger mt-2";
+        feedback.textContent = err.message || "No se pudo registrar la conciliación.";
+      } finally {
+        reconciliationSaving = false;
+        updateReconciliationPreview();
+      }
+    }
 
     async function openDetailByDeliveryNo(deliveryNo){
       hideAlert("alert_modal");
       el("m_items_body").innerHTML = "";
       el("m_note_block").classList.add("d-none");
       el("m_note_block").textContent = "";
+      configureReconciliation({}, [], false);
 
       // Reset void section
       currentDispatchId = null;
@@ -859,6 +968,7 @@
         const externalReconciled = isExternalReconciled(header);
         const editableStatuses = new Set(['draft', 'confirmed', 'observed', 'validated']);
         const canEdit = isAdmin && editableStatuses.has(header.status) && !externalReconciled;
+        configureReconciliation(header, items, isAdmin && header.status === "validated" && !externalReconciled);
 
         // Mostrar/ocultar columna de acción
         el("m_col_action").classList.toggle("d-none", !canEdit);
@@ -1853,6 +1963,8 @@
 
       // Botón anular despacho (en el modal)
       el("btn_void").addEventListener("click", voidDispatch);
+      el("m_reconcile_form").addEventListener("submit", submitReconciliation);
+      el("m_reconcile_form").addEventListener("input", updateReconciliationPreview);
 
       // Botones ajuste de items (en el modal)
       el("btn_adj_save").addEventListener("click", saveAdjust);

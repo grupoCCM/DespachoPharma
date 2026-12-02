@@ -34,3 +34,44 @@ assert.match(elements.tbody_movements.innerHTML, /Conciliación anulada/);
 assert.match(history, /Motivo correccion,Venta ERP,Comprobante ERP/);
 assert.match(history, /deliveryRef = [\s\S]*?d\.external_voucher_no/);
 console.log("Conciliacion parcial: Kardex, saldo y referencias de exportacion OK");
+
+(async () => {
+  const inputs = {
+    rec_item: { value: "synthetic-code" }, rec_qty: { value: "2" },
+    rec_sale: { value: "123" }, rec_voucher: { value: "TEST-10" },
+    rec_lot: { value: "TEST-LOT" }, rec_expiry: { value: "2027-03" },
+    delivery_no: { value: "1" }
+  };
+  const block = history.slice(history.indexOf("    let currentReconciliation = null;"),
+    history.indexOf("    async function openDetailByDeliveryNo"));
+  const calls = [];
+  const ctx = {
+    el: key => inputs[key] ||= {},
+    getSession: () => ({ role: ctx.role, token: "test-token" }),
+    callRpc: (name, body) => {
+      calls.push({ name, body });
+      return Promise.resolve({ delivery_no: 10, qty: 1, already_registered: false });
+    }
+  };
+  vm.runInNewContext(block + `
+    currentReconciliation = { deliveryNo:1, date:"2026-01-01", items:new Map([["synthetic-code",1]]) };
+    this.submit = submitReconciliation;
+    this.refresh = updateReconciliationPreview;
+  `, ctx);
+  ctx.refresh();
+  assert.match(inputs.rec_preview.textContent, /^1 pendiente/);
+  const event = { preventDefault() {} };
+  ctx.role = "dispatch";
+  await ctx.submit(event);
+  assert.equal(calls.length, 0);
+  ctx.role = "admin";
+  await Promise.all([ctx.submit(event), ctx.submit(event)]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, "rpc_dispatch_reconcile_partial");
+  assert.equal(calls[0].body.p_invoiced_qty, 2);
+  assert.equal(calls[0].body.p_delivery_no, 1);
+  assert.equal(calls[0].body.p_expiry_month, "2027-03-01");
+  assert.match(inputs.rec_feedback.textContent, /#10.*1 unidad/);
+  assert.equal(inputs.rec_submit.disabled, true);
+  console.log("Formulario admin: cantidad pendiente, RPC y proteccion contra doble envio OK");
+})().catch(err => { console.error(err); process.exitCode = 1; });
